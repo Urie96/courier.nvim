@@ -3,9 +3,13 @@
 -- Filetype: rpc          for request files (first line + metadata + body)
 -- Filetype: rpc_response  for response preview (first line, metadata, body)
 --
+-- Request formats:
+--   curl:   GET https://example.com/path     + metadata headers + body
+--   cmd:    CMD bash                          + ARG:/ENV: metadata + body as stdin
+--
 -- Usage:
 --   require('rpc').run_current()
---   Or override the default curl builder:
+--   Or override the default request builder:
 --   require('rpc').setup({
 --     build_request_command = function(first_line, metadata, body)
 --       -- Build a command from the parsed request.
@@ -15,12 +19,19 @@
 --       -- @return command   string[]              Argument list for vim.system
 --       -- @return parse_fn  function              Response parser:
 --       --   parse_fn(stdout) -> first_line (string), metadata (table), body (string)
+--       -- @return exec_opts table|nil             Optional: { stdin = string, env = table }
+--       --
+--       -- Return nil as command to fall back to the built-in builder
+--       -- (CMD -> cmd builder, otherwise curl builder).
 --     end,
 --   })
 --   require('rpc').run_current()
 --   Or map <CR> in rpc buffers to trigger it automatically.
 
 local M = {}
+
+local curl = require('rpc.curl')
+local cmd = require('rpc.cmd')
 
 local state = {
   preview_buf = nil,
@@ -175,98 +186,6 @@ local function open_inspect_window(lines)
       state.inspect_win = nil
     end
   end, { buffer = buf, silent = true, nowait = true, desc = 'Close inspect window' })
-end
-
---- ── Default curl command builder ─────────────────────────────────────
-
-local function parse_curl_headers(header_text)
-  local lines = vim.split(header_text, '\n', { plain = true })
-  local first_line = lines[1] or ''
-  local metadata = {}
-
-  for idx = 2, #lines do
-    local line = lines[idx]
-    if line ~= '' then
-      local key, value = line:match '^([^:]+):%s*(.*)$'
-      if key then
-        key = trim(key)
-        if not metadata[key] then metadata[key] = {} end
-        table.insert(metadata[key], trim(value))
-      end
-    end
-  end
-
-  return first_line, metadata
-end
-
-local function is_curl_header_block(header_text)
-  if not header_text:match '^HTTP/%S+%s+%d%d%d' then return false end
-
-  local lines = vim.split(header_text, '\n', { plain = true })
-  for idx = 2, #lines do
-    local line = lines[idx]
-    if line ~= '' and not line:match '^[^:]+:' then return false end
-  end
-
-  return true
-end
-
-local function parse_curl_response(stdout)
-  local text = (stdout or ''):gsub('\r\n', '\n'):gsub('\r', '\n')
-  local header_text, body = text:match '^(.-)\n\n(.*)$'
-
-  if not header_text or not is_curl_header_block(header_text) then return '', {}, text end
-
-  while true do
-    local next_header_text, next_body = body:match '^(.-)\n\n(.*)$'
-    if not next_header_text or not is_curl_header_block(next_header_text) then break end
-    header_text = next_header_text
-    body = next_body
-  end
-
-  local first_line, metadata = parse_curl_headers(header_text)
-  return first_line, metadata, body
-end
-
---- Build a curl command for a parsed request block.
----
---- The request first line must be `METHOD URL`. Metadata entries are sent as
---- HTTP headers, and a non-empty body is passed as a command-line argument.
----
---- @param first_line string
---- @param metadata table<string,list<string>>
---- @param body string|nil
---- @return string[] command
---- @return function parse_fn
-function M.build_curl_command(first_line, metadata, body)
-  local method, url = first_line:match '^(%S+)%s+(%S+)$'
-  if not method or not url then error 'curl builder requires first line in the form: METHOD URL' end
-
-  local command = { 'curl', '-sS', '-i', '-X', method }
-
-  local keys = vim.tbl_keys(metadata or {})
-  table.sort(keys)
-  for _, key in ipairs(keys) do
-    local values = metadata[key]
-    if type(values) == 'table' then
-      for _, value in ipairs(values) do
-        table.insert(command, '-H')
-        table.insert(command, key .. ': ' .. value)
-      end
-    else
-      table.insert(command, '-H')
-      table.insert(command, key .. ': ' .. tostring(values))
-    end
-  end
-
-  if body and body ~= '' then
-    table.insert(command, '--data-raw')
-    table.insert(command, body)
-  end
-
-  table.insert(command, url)
-
-  return command, parse_curl_response
 end
 
 --- ── Response display ─────────────────────────────────────────────────
@@ -557,9 +476,24 @@ local function parse_current_request()
   return first_line, metadata, body_raw, unresolved_variables
 end
 
+--- ── Built-in command builder dispatch ────────────────────────────────
+
+--- Choose the built-in builder based on the request first line:
+--- `CMD <executable>` goes to the cmd builder, anything else to curl.
+local function default_build_fn(first_line, metadata, body)
+  if first_line:match '^CMD%s' then
+    return cmd.build_cmd_command(first_line, metadata, body)
+  end
+  return curl.build_curl_command(first_line, metadata, body)
+end
+
 --- ── Setup (public API) ───────────────────────────────────────────────
 
 --- Configure rpc.nvim with an optional user-provided command builder.
+---
+--- If `build_request_command` is given, it is tried first; returning `nil`
+--- as its first value falls back to the built-in builder (CMD -> cmd,
+--- otherwise curl).
 ---
 --- @param opts table|nil  May contain `build_request_command` function.
 function M.setup(opts)
@@ -568,7 +502,7 @@ function M.setup(opts)
   if opts.build_request_command ~= nil and type(opts.build_request_command) ~= 'function' then
     error 'rpc.setup() requires build_request_command to be a function'
   end
-  state.build_fn = opts.build_request_command or state.build_fn or M.build_curl_command
+  state.build_fn = opts.build_request_command or state.build_fn or default_build_fn
 end
 
 local function notify_unresolved_variables(unresolved_variables)
@@ -580,12 +514,18 @@ local function notify_unresolved_variables(unresolved_variables)
 end
 
 local function build_current_request()
-  local build_fn = state.build_fn or M.build_curl_command
-
   local first_line, metadata, body_raw, unresolved_variables = parse_current_request()
   notify_unresolved_variables(unresolved_variables)
 
-  local command, parse_fn = build_fn(first_line, metadata, body_raw)
+  -- Try the user-provided builder first; fall back to the built-in dispatch
+  -- when it is unset or returns nil (meaning: not handled).
+  local command, parse_fn, exec_opts
+  if state.build_fn then
+    command, parse_fn, exec_opts = state.build_fn(first_line, metadata, body_raw)
+  end
+  if not command then
+    command, parse_fn, exec_opts = default_build_fn(first_line, metadata, body_raw)
+  end
 
   if type(command) ~= 'table' or #command == 0 then
     error 'build_request_command must return a non-empty command array'
@@ -594,7 +534,7 @@ local function build_current_request()
     error 'build_request_command must return a parse function as second return value'
   end
 
-  return command, parse_fn
+  return command, parse_fn, exec_opts
 end
 
 local function command_to_inspect_lines(command)
@@ -640,7 +580,7 @@ function M.run_current()
     return
   end
 
-  local ok_build, command, parse_fn = pcall(build_current_request)
+  local ok_build, command, parse_fn, exec_opts = pcall(build_current_request)
   if not ok_build then
     notify(command, vim.log.levels.ERROR)
     return
@@ -657,7 +597,13 @@ function M.run_current()
   state.start_time = vim.loop.now()
   set_preview_content('', {}, '{"_status": "loading"}')
 
-  local spawn_ok, spawn_err = pcall(vim.system, command, { text = true }, function(result)
+  local sys_opts = { text = true }
+  if exec_opts then
+    if exec_opts.stdin ~= nil then sys_opts.stdin = exec_opts.stdin end
+    if exec_opts.env ~= nil then sys_opts.env = exec_opts.env end
+  end
+
+  local spawn_ok, spawn_err = pcall(vim.system, command, sys_opts, function(result)
     state.running = false
     vim.schedule(function()
       -- Parse the response via the user-provided parse function
