@@ -1,4 +1,4 @@
--- rpc.nvim — default curl command builder and response parser
+-- courier.nvim — default curl command builder and response parser
 
 local M = {}
 
@@ -12,7 +12,7 @@ local function parse_curl_headers(header_text)
   for idx = 2, #lines do
     local line = lines[idx]
     if line ~= '' then
-      local key, value = line:match '^([^:]+):%s*(.*)$'
+      local key, value = line:match('^([^:]+):%s*(.*)$')
       if key then
         key = trim(key)
         if not metadata[key] then metadata[key] = {} end
@@ -25,25 +25,35 @@ local function parse_curl_headers(header_text)
 end
 
 local function is_curl_header_block(header_text)
-  if not header_text:match '^HTTP/%S+%s+%d%d%d' then return false end
+  if not header_text:match('^HTTP/%S+%s+%d%d%d') then return false end
 
   local lines = vim.split(header_text, '\n', { plain = true })
   for idx = 2, #lines do
     local line = lines[idx]
-    if line ~= '' and not line:match '^[^:]+:' then return false end
+    if line ~= '' and not line:match('^[^:]+:') then return false end
   end
 
   return true
 end
 
+--- Parse a curl `-i` response into `first_line, metadata, body`.
+---
+--- Redirect chains produce several header blocks; the last one wins, which is
+--- what you actually care about.  Anything that is not a header block is
+--- returned verbatim as the body.
+---
+--- @param stdout string|nil
+--- @return string first_line
+--- @return table<string, list<string>> metadata
+--- @return string body
 local function parse_curl_response(stdout)
   local text = (stdout or ''):gsub('\r\n', '\n'):gsub('\r', '\n')
-  local header_text, body = text:match '^(.-)\n\n(.*)$'
+  local header_text, body = text:match('^(.-)\n\n(.*)$')
 
   if not header_text or not is_curl_header_block(header_text) then return '', {}, text end
 
   while true do
-    local next_header_text, next_body = body:match '^(.-)\n\n(.*)$'
+    local next_header_text, next_body = body:match('^(.-)\n\n(.*)$')
     if not next_header_text or not is_curl_header_block(next_header_text) then break end
     header_text = next_header_text
     body = next_body
@@ -64,8 +74,8 @@ end
 --- @return string[] command
 --- @return function parse_fn
 function M.build_curl_command(first_line, metadata, body)
-  local method, url = first_line:match '^(%S+)%s+(%S+)$'
-  if not method or not url then error 'curl builder requires first line in the form: METHOD URL' end
+  local method, url = first_line:match('^(%S+)%s+(%S+)$')
+  if not method or not url then error('curl builder requires first line in the form: METHOD URL') end
 
   local command = { 'curl', '-sS', '-i', '-X', method }
 
@@ -91,7 +101,10 @@ function M.build_curl_command(first_line, metadata, body)
 
   table.insert(command, url)
 
-  return command, parse_curl_response
+  return command, M.parse_response
 end
+
+--- Public alias so the parser can be unit tested on its own.
+M.parse_response = parse_curl_response
 
 return M

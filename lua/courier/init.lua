@@ -1,16 +1,29 @@
--- rpc.nvim — RPC request runner with response preview
+-- courier.nvim — deliver a request, show the response
 --
--- Filetype: rpc          for request files (first line + metadata + body)
--- Filetype: rpc_response  for response preview (first line, metadata, body)
+-- Filetype: courier          for request files (first line + metadata + body)
+-- Filetype: courier_response for the response preview (first line, metadata, body)
 --
--- Request formats:
---   curl:   GET https://example.com/path     + metadata headers + body
---   cmd:    CMD bash                          + ARG:/ENV: metadata + body as stdin
+-- A request block is one command plus the data to send it:
+--
+--   ###
+--   GET https://example.com/users        -- HTTP, sent through curl
+--   Accept: application/json
+--
+--   ###
+--   CMD bash                             -- anything else, body becomes stdin
+--   ARG: -c
+--   ARG: cat
+--   ENV: LANG=C.UTF-8
+--
+-- Blocks are separated by `###`, metadata is `Key: Value`, and everything
+-- after the first blank line is the body.  See lua/courier/parse.lua for the
+-- full format description.
 --
 -- Usage:
---   require('rpc').run_current()
+--   require('courier').run_current()
+--   require('courier').inspect_current()   -- show the generated command
 --   Or override the default request builder:
---   require('rpc').setup({
+--   require('courier').setup({
 --     build_request_command = function(first_line, metadata, body)
 --       -- Build a command from the parsed request.
 --       -- @param first_line  string                First line of the request (required)
@@ -25,13 +38,12 @@
 --       -- (CMD -> cmd builder, otherwise curl builder).
 --     end,
 --   })
---   require('rpc').run_current()
---   Or map <CR> in rpc buffers to trigger it automatically.
 
 local M = {}
 
-local curl = require('rpc.curl')
-local cmd = require('rpc.cmd')
+local parse = require('courier.parse')
+local curl = require('courier.curl')
+local cmd = require('courier.cmd')
 
 local state = {
   preview_buf = nil,
@@ -43,15 +55,7 @@ local state = {
   build_fn = nil,
 }
 
-local function notify(msg, level) vim.notify(msg, level or vim.log.levels.INFO, { title = 'rpc' }) end
-
-local function trim(text) return (text:gsub('^%s+', ''):gsub('%s+$', '')) end
-
-local function is_blank(line) return line == nil or line:match '^%s*$' ~= nil end
-
-local function is_separator(line) return line ~= nil and line:match '^%s*###' ~= nil end
-
-local function is_comment(line) return line ~= nil and not is_separator(line) and line:match '^%s*#' ~= nil end
+local function notify(msg, level) vim.notify(msg, level or vim.log.levels.INFO, { title = 'courier' }) end
 
 --- ── Buffer / window helpers ──────────────────────────────────────────
 
@@ -61,20 +65,20 @@ local function ensure_preview_buffer()
   local buf = vim.api.nvim_create_buf(false, true)
   state.preview_buf = buf
 
-  pcall(vim.api.nvim_buf_set_name, buf, 'rpc-response')
+  pcall(vim.api.nvim_buf_set_name, buf, 'courier-response')
 
   vim.bo[buf].buftype = 'nofile'
   vim.bo[buf].bufhidden = 'hide'
   vim.bo[buf].swapfile = false
   vim.bo[buf].buflisted = false
-  vim.bo[buf].filetype = 'rpc_response'
+  vim.bo[buf].filetype = 'courier_response'
 
   return buf
 end
 
 local function configure_preview_window(win)
   local buf = vim.api.nvim_win_get_buf(win)
-  if vim.bo[buf].filetype == 'rpc_response' then
+  if vim.bo[buf].filetype == 'courier_response' then
     vim.wo[win].foldmethod = 'indent'
   else
     vim.wo[win].foldmethod = 'expr'
@@ -102,7 +106,7 @@ local function ensure_preview_window()
     return buf
   end
 
-  vim.cmd 'botright vsplit'
+  vim.cmd('botright vsplit')
   state.preview_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(state.preview_win, buf)
   configure_preview_window(state.preview_win)
@@ -222,258 +226,19 @@ local function set_preview_content(first_line, metadata, body)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
   vim.bo[buf].modified = false
-  vim.bo[buf].filetype = 'rpc_response'
+  vim.bo[buf].filetype = 'courier_response'
 end
 
 --- ── Request parsing ──────────────────────────────────────────────────
 
-local function get_block_range(lines, cursor_line)
-  local block_start
-  if is_separator(lines[cursor_line]) then
-    block_start = cursor_line + 1
-  else
-    local previous_separator = nil
-    for line_nr = cursor_line, 1, -1 do
-      if is_separator(lines[line_nr]) then
-        previous_separator = line_nr
-        break
-      end
-    end
-    block_start = previous_separator and (previous_separator + 1) or 1
-  end
-
-  local next_separator = nil
-  for line_nr = block_start, #lines do
-    if is_separator(lines[line_nr]) then
-      next_separator = line_nr
-      break
-    end
-  end
-
-  local block_end = next_separator and (next_separator - 1) or #lines
-
-  while block_start <= block_end and is_blank(lines[block_start]) do
-    block_start = block_start + 1
-  end
-  while block_end >= block_start and is_blank(lines[block_end]) do
-    block_end = block_end - 1
-  end
-
-  if block_start > block_end then error 'empty request block' end
-
-  return block_start, block_end
-end
-
-local function parse_metadata_line(line, line_nr)
-  local key, value = line:match '^%s*([^:]+)%s*:%s*(.-)%s*$'
-  if not key then error(('invalid metadata at line %d: %s'):format(line_nr, line)) end
-  return trim(key), trim(value)
-end
-
-local function decode_basic_variable_escapes(value)
-  local escapes = {
-    n = '\n',
-    r = '\r',
-    t = '\t',
-    ['"'] = '"',
-    ["'"] = "'",
-    ['\\'] = '\\',
-  }
-
-  return (value:gsub('\\(.)', function(char) return escapes[char] or ('\\' .. char) end))
-end
-
-local function parse_variable_value(raw_value, line_nr)
-  local value = trim(raw_value)
-  local quote = value:sub(1, 1)
-
-  if quote == '"' then
-    local ok, decoded = pcall(vim.json.decode, value)
-    if not ok or type(decoded) ~= 'string' then
-      error(('invalid quoted variable value at line %d: %s'):format(line_nr, value))
-    end
-    return decoded
-  end
-
-  if quote == "'" then
-    if value:sub(-1) ~= "'" then error(('invalid quoted variable value at line %d: %s'):format(line_nr, value)) end
-    return decode_basic_variable_escapes(value:sub(2, -2))
-  end
-
-  return decode_basic_variable_escapes(value)
-end
-
-local function parse_variable_declaration(line, line_nr)
-  local name, value = line:match '^%s*@([%w_.%-]+)%s*=%s*(.-)%s*$'
-  if name then return name, parse_variable_value(value, line_nr) end
-  if line:match '^%s*@' then error(('invalid variable declaration at line %d: %s'):format(line_nr, line)) end
-  return nil, nil
-end
-
-local function is_variable_declaration(line) return line ~= nil and line:match '^%s*@[%w_.%-]+%s*=' ~= nil end
-
-local function replace_variables_in_text(text, variables, unresolved_variables)
-  if text == nil then return nil end
-
-  return (
-    text:gsub('({{%s*([%w_.%-]+)%s*}})', function(placeholder, name)
-      local value = variables[name]
-      if value == nil then
-        -- Fall back to system environment variables
-        value = vim.env[name]
-      end
-      if value == nil then
-        unresolved_variables[name] = true
-        return placeholder
-      end
-      return value
-    end)
-  )
-end
-
-local function collect_variable_declarations(lines, start_line, end_line, variables, unresolved_variables)
-  while start_line <= end_line and is_blank(lines[start_line]) do
-    start_line = start_line + 1
-  end
-  while end_line >= start_line and is_blank(lines[end_line]) do
-    end_line = end_line - 1
-  end
-
-  local header_end = end_line
-  for line_nr = start_line, end_line do
-    if is_blank(lines[line_nr]) then
-      header_end = line_nr - 1
-      break
-    end
-  end
-
-  for line_nr = start_line, header_end do
-    local line = lines[line_nr]
-    if not is_comment(line) then
-      local name, value = parse_variable_declaration(line, line_nr)
-      if name then variables[name] = replace_variables_in_text(value, variables, unresolved_variables) end
-    end
-  end
-end
-
-local function collect_variables(lines, block_start, block_header_end)
-  local variables = {}
-  local unresolved_variables = {}
-  local first_separator = nil
-
-  for line_nr = 1, #lines do
-    if is_separator(lines[line_nr]) then
-      first_separator = line_nr
-      break
-    end
-  end
-
-  if first_separator and first_separator > 1 then
-    collect_variable_declarations(lines, 1, first_separator - 1, variables, unresolved_variables)
-  end
-
-  collect_variable_declarations(lines, block_start, block_header_end, variables, unresolved_variables)
-
-  return variables, unresolved_variables
-end
-
-local function replace_variables_in_lines(lines, variables, unresolved_variables)
-  local replaced_lines = {}
-  for _, line in ipairs(lines) do
-    local replaced = replace_variables_in_text(line, variables, unresolved_variables)
-    for _, replaced_line in ipairs(vim.split(replaced, '\n', { plain = true })) do
-      table.insert(replaced_lines, replaced_line)
-    end
-  end
-  return replaced_lines
-end
-
 --- Parse the request block under the cursor.
 ---
---- Returns `first_line, metadata, body_raw, unresolved_variables` where:
----   - first_line (string)  — first non-blank non-comment line (required)
----   - metadata   (table<string,list<string>>)
----   - body_raw   (string)
----   - unresolved_variables (table<string,true>)
+--- Thin buffer wrapper around `courier.parse.parse_block`.
 local function parse_current_request()
   local buf = vim.api.nvim_get_current_buf()
   local cursor_line = vim.api.nvim_win_get_cursor(0)[1]
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  local block_start, block_end = get_block_range(lines, cursor_line)
-
-  local block_lines = {}
-  for line_nr = block_start, block_end do
-    table.insert(block_lines, lines[line_nr])
-  end
-
-  -- Collect variables from the original header range, then expand before
-  -- parsing the request. Expansion may introduce new header/body lines.
-  local original_separator_idx = nil
-  for idx, line in ipairs(block_lines) do
-    if is_blank(line) then
-      original_separator_idx = idx
-      break
-    end
-  end
-
-  local original_header_end = original_separator_idx and (original_separator_idx - 1) or #block_lines
-  local variables, unresolved_variables = collect_variables(lines, block_start, block_start + original_header_end - 1)
-  block_lines = replace_variables_in_lines(block_lines, variables, unresolved_variables)
-
-  -- Find the first blank line – it separates header (first line + metadata)
-  -- from the optional body.
-  local separator_idx = nil
-  for idx, line in ipairs(block_lines) do
-    if is_blank(line) then
-      separator_idx = idx
-      break
-    end
-  end
-
-  local header_end = separator_idx and (separator_idx - 1) or #block_lines
-
-  -- ── First line (required) ──────────────────────────────────────────
-  local first_line = nil
-  local first_line_idx = nil
-  for idx = 1, header_end do
-    local line = block_lines[idx]
-    if not is_blank(line) and not is_comment(line) and not is_variable_declaration(line) then
-      first_line = line
-      first_line_idx = idx
-      break
-    end
-  end
-  if not first_line then error 'missing required first line' end
-
-  -- Validate first line has exactly two parts separated by whitespace
-  -- e.g., "RPC SayHello" or "GET /path"
-  local parts = vim.split(first_line, '%s+')
-  if #parts ~= 2 then
-    error(('first line must have exactly two parts (e.g., "RPC SayHello"), got %d: %s'):format(#parts, first_line))
-  end
-
-  -- ── Metadata (optional, duplicate keys → list) ─────────────────────
-  local metadata = {}
-  for idx = first_line_idx + 1, header_end do
-    local line = block_lines[idx]
-    if not is_blank(line) and not is_comment(line) and not is_variable_declaration(line) then
-      local key, value = parse_metadata_line(line, block_start + idx - 1)
-      if not metadata[key] then metadata[key] = {} end
-      table.insert(metadata[key], value)
-    end
-  end
-
-  -- ── Body (optional) ────────────────────────────────────────────────
-  local body_raw = ''
-  if separator_idx then
-    local body_lines = {}
-    for idx = separator_idx + 1, #block_lines do
-      table.insert(body_lines, block_lines[idx])
-    end
-    body_raw = table.concat(body_lines, '\n')
-  end
-
-  return first_line, metadata, body_raw, unresolved_variables
+  return parse.parse_block(lines, cursor_line)
 end
 
 --- ── Built-in command builder dispatch ────────────────────────────────
@@ -481,15 +246,13 @@ end
 --- Choose the built-in builder based on the request first line:
 --- `CMD <executable>` goes to the cmd builder, anything else to curl.
 local function default_build_fn(first_line, metadata, body)
-  if first_line:match '^CMD%s' then
-    return cmd.build_cmd_command(first_line, metadata, body)
-  end
+  if first_line:match('^CMD%s') then return cmd.build_cmd_command(first_line, metadata, body) end
   return curl.build_curl_command(first_line, metadata, body)
 end
 
 --- ── Setup (public API) ───────────────────────────────────────────────
 
---- Configure rpc.nvim with an optional user-provided command builder.
+--- Configure courier.nvim with an optional user-provided command builder.
 ---
 --- If `build_request_command` is given, it is tried first; returning `nil`
 --- as its first value falls back to the built-in builder (CMD -> cmd,
@@ -498,9 +261,9 @@ end
 --- @param opts table|nil  May contain `build_request_command` function.
 function M.setup(opts)
   opts = opts or {}
-  if type(opts) ~= 'table' then error 'rpc.setup() requires a table argument' end
+  if type(opts) ~= 'table' then error('courier.setup() requires a table argument') end
   if opts.build_request_command ~= nil and type(opts.build_request_command) ~= 'function' then
-    error 'rpc.setup() requires build_request_command to be a function'
+    error('courier.setup() requires build_request_command to be a function')
   end
   state.build_fn = opts.build_request_command or state.build_fn or default_build_fn
 end
@@ -514,24 +277,24 @@ local function notify_unresolved_variables(unresolved_variables)
 end
 
 local function build_current_request()
-  local first_line, metadata, body_raw, unresolved_variables = parse_current_request()
+  local first_line, metadata, body, unresolved_variables = parse_current_request()
   notify_unresolved_variables(unresolved_variables)
 
   -- Try the user-provided builder first; fall back to the built-in dispatch
   -- when it is unset or returns nil (meaning: not handled).
   local command, parse_fn, exec_opts
   if state.build_fn then
-    command, parse_fn, exec_opts = state.build_fn(first_line, metadata, body_raw)
+    command, parse_fn, exec_opts = state.build_fn(first_line, metadata, body)
   end
   if not command then
-    command, parse_fn, exec_opts = default_build_fn(first_line, metadata, body_raw)
+    command, parse_fn, exec_opts = default_build_fn(first_line, metadata, body)
   end
 
   if type(command) ~= 'table' or #command == 0 then
-    error 'build_request_command must return a non-empty command array'
+    error('build_request_command must return a non-empty command array')
   end
   if type(parse_fn) ~= 'function' then
-    error 'build_request_command must return a parse function as second return value'
+    error('build_request_command must return a parse function as second return value')
   end
 
   return command, parse_fn, exec_opts
@@ -564,10 +327,8 @@ function M.inspect_in_response()
     return
   end
 
-  local shell_line = table.concat(
-    vim.tbl_map(function(arg) return vim.fn.shellescape(tostring(arg)) end, command_or_err),
-    ' '
-  )
+  local shell_line =
+    table.concat(vim.tbl_map(function(arg) return vim.fn.shellescape(tostring(arg)) end, command_or_err), ' ')
 
   set_preview_content('', {}, shell_line)
 end
@@ -576,7 +337,7 @@ end
 
 function M.run_current()
   if state.running then
-    notify('RPC request already running', vim.log.levels.WARN)
+    notify('request already running', vim.log.levels.WARN)
     return
   end
 
@@ -588,13 +349,13 @@ function M.run_current()
 
   local executable = command[1]
   if vim.fn.executable(executable) == 0 then
-    notify('rpc command is not executable: ' .. executable, vim.log.levels.ERROR)
+    notify('command is not executable: ' .. executable, vim.log.levels.ERROR)
     return
   end
 
   -- Execute ───────────────────────────────────────────────────────────
   state.running = true
-  state.start_time = vim.loop.now()
+  state.start_time = vim.uv.now()
   set_preview_content('', {}, '{"_status": "loading"}')
 
   local sys_opts = { text = true }

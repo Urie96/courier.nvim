@@ -1,4 +1,4 @@
--- rpc.nvim — default cmd command builder
+-- courier.nvim — default cmd command builder
 --
 -- Request format:
 --   CMD <executable>      First line (two parts only)
@@ -11,7 +11,7 @@
 
 local M = {}
 
-local function notify(msg, level) vim.notify(msg, level or vim.log.levels.INFO, { title = 'rpc' }) end
+local function notify(msg, level) vim.notify(msg, level or vim.log.levels.INFO, { title = 'courier' }) end
 
 --- Build a command for a CMD request block.
 ---
@@ -27,14 +27,12 @@ local function notify(msg, level) vim.notify(msg, level or vim.log.levels.INFO, 
 --- @return function parse_fn
 --- @return table exec_opts  `{ stdin = string, env = table<string,string> }`
 function M.build_cmd_command(first_line, metadata, body)
-  local executable = first_line:match '^CMD%s+(%S+)$'
-  if not executable then error 'cmd builder requires first line in the form: CMD <executable>' end
+  local executable = first_line:match('^CMD%s+(%S+)$')
+  if not executable then error('cmd builder requires first line in the form: CMD <executable>') end
 
   -- Echo the request first line (e.g. `CMD bash`) so the preview renders
   -- a proper header line instead of leading blank lines.
-  local function parse_cmd_response(stdout)
-    return first_line, {}, stdout or ''
-  end
+  local function parse_cmd_response(stdout) return first_line, {}, stdout or '' end
 
   local command = { executable }
   local env = {}
@@ -51,10 +49,8 @@ function M.build_cmd_command(first_line, metadata, body)
       end
     elseif key == 'ENV' then
       for _, value in ipairs(values) do
-        local name, val = value:match '^([%a_][%w_]*)=(.*)$'
-        if not name then
-          error(('cmd builder: invalid ENV entry (expected KEY=VALUE): %s'):format(value))
-        end
+        local name, val = value:match('^([%a_][%w_]*)=(.*)$')
+        if not name then error(('cmd builder: invalid ENV entry (expected KEY=VALUE): %s'):format(value)) end
         env[name] = val
       end
     else
